@@ -23,99 +23,182 @@ app.use(
   })
 );
 
-// --- In-memory demo store (replace with PostgreSQL/MySQL before real money) ---
+// --- In-memory demo store (replace with PostgreSQL before live INR) ---
 const db = {
   users: {
     player_001: { balance: 1000, held: 0 },
   },
   orders: new Map(),
   payouts: new Map(),
-  events: new Set(),
+  creditedOrders: new Set(),
+  processedEvents: new Set(),
 };
 
 function isSandboxMockEnabled() {
   return String(process.env.SANDBOX_MOCK || '').toLowerCase() === 'true';
 }
 
-function getNovaPayBaseUrl() {
-  return String(process.env.NOVAPAY_BASE_URL || '').replace(/\/+$/, '');
+function getGatewayUrl() {
+  return String(
+    process.env.GATEWAY_URL ||
+      process.env.NOVAPAY_BASE_URL ||
+      'https://novapay-upi-gateway.onrender.com'
+  ).replace(/\/+$/, '');
 }
 
-// --- 1. Webhook route MUST come BEFORE express.json() ---
-app.post(
-  '/webhooks/novapay',
-  express.raw({ type: 'application/json' }),
-  (req, res) => {
-    const signatureHeader = req.get('x-novapay-signature') || '';
-    const timestampHeader = req.get('x-novapay-timestamp') || '';
-    const rawBody = req.body;
+function getWebhookUrl() {
+  return String(
+    process.env.WEBHOOK_URL || 'https://novapay-webhook.onrender.com/webhooks/novapay'
+  ).trim();
+}
 
-    if (!Buffer.isBuffer(rawBody) || !verifySignature(rawBody, timestampHeader, signatureHeader)) {
-      return res.status(401).json({ error: 'Invalid webhook signature' });
-    }
+function getWebhookSecret() {
+  return String(process.env.WEBHOOK_SECRET || '').trim();
+}
 
-    let event;
-    try {
-      event = JSON.parse(rawBody.toString('utf8'));
-    } catch {
-      return res.status(400).json({ error: 'Invalid JSON payload' });
-    }
+function buildSortedBaseString(payload) {
+  return Object.keys(payload || {})
+    .filter((k) => k !== 'sign' && payload[k] !== undefined && payload[k] !== null)
+    .sort()
+    .map((k) => {
+      const v = payload[k];
+      return `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`;
+    })
+    .join('&');
+}
 
-    const eventId = event.event_id;
-    if (!eventId) {
-      return res.status(400).json({ error: 'Missing event_id' });
-    }
+function verifySortedHmac(payload, secret) {
+  if (!secret || !payload?.sign) return false;
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(buildSortedBaseString(payload))
+    .digest('hex');
+  const actualBuf = Buffer.from(String(payload.sign).trim(), 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
 
-    if (db.events.has(eventId)) {
-      return res.status(200).json({ ok: true, duplicate: true });
-    }
+function creditOrderOnce(orderId, amount, utr = '') {
+  const order = db.orders.get(orderId);
+  if (!order) return { credited: false, reason: 'order_not_found' };
 
-    const data = event.data || {};
-    if (event.type === 'payin.succeeded' && data.order_id) {
-      const order = db.orders.get(data.order_id);
-      if (order && order.status === 'PENDING') {
-        order.status = 'SUCCESS';
-        db.users[order.userId].balance = Number(
-          (db.users[order.userId].balance + Number(order.amount)).toFixed(2)
-        );
-      }
-    } else if (event.type === 'payin.failed' && data.order_id) {
-      const order = db.orders.get(data.order_id);
-      if (order && order.status === 'PENDING') {
-        order.status = 'FAILED';
-      }
-    } else if (event.type === 'payout.settled' && data.payout_id) {
-      const payout = db.payouts.get(data.payout_id);
-      if (payout && payout.status === 'PROCESSING') {
-        payout.status = 'SETTLED';
-        db.users[payout.userId].held = Number(
-          Math.max(0, db.users[payout.userId].held - Number(payout.amount)).toFixed(2)
-        );
-      }
-    } else if (event.type === 'payout.failed' && data.payout_id) {
-      const payout = db.payouts.get(data.payout_id);
-      if (payout && payout.status === 'PROCESSING') {
-        payout.status = 'FAILED';
-        const amt = Number(payout.amount);
-        db.users[payout.userId].held = Number(Math.max(0, db.users[payout.userId].held - amt).toFixed(2));
-        db.users[payout.userId].balance = Number((db.users[payout.userId].balance + amt).toFixed(2));
-      }
-    }
+  order.status = 'PAID';
+  if (utr) order.utr = utr;
 
-    db.events.add(eventId);
-    return res.status(200).json({ ok: true });
+  if (db.creditedOrders.has(orderId)) {
+    return { credited: false, duplicate: true, order };
   }
-);
 
-app.use(express.json());
+  db.creditedOrders.add(orderId);
+  const userId = order.userId || 'player_001';
+  const user = db.users[userId] || (db.users[userId] = { balance: 0, held: 0 });
+  user.balance = Number((user.balance + Number(amount || order.amount || 0)).toFixed(2));
+  order.credited_at = new Date().toISOString();
 
-app.get('/health', (req, res) => {
-  res.status(200).json({ ok: true, sandboxMock: isSandboxMockEnabled() });
+  return { credited: true, order, balance: user.balance };
+}
+
+function handleCallbackPayload(sourceName, req, res) {
+  const body = req.body || {};
+  const secret = getWebhookSecret();
+
+  if (secret && !verifySortedHmac(body, secret)) {
+    return res.status(401).json({ ok: false, source: sourceName, error: 'Invalid webhook signature' });
+  }
+
+  // Payout status callback
+  if (body.event === 'payout.status') {
+    const payoutRef = String(body.merchant_order_id || body.merchant_order_no || body.payout_id || '').trim();
+    const eventKey = `${sourceName}:payout:${payoutRef}:${String(body.status || '').toUpperCase()}`;
+    if (db.processedEvents.has(eventKey)) {
+      return res.status(200).json({ ok: true, duplicate: true, source: sourceName });
+    }
+    db.processedEvents.add(eventKey);
+
+    const payout = db.payouts.get(payoutRef);
+    if (payout) {
+      const st = String(body.status || '').toUpperCase();
+      const user = db.users[payout.userId] || (db.users[payout.userId] = { balance: 0, held: 0 });
+      const amt = Number(payout.amount || 0);
+
+      if (['SUCCESS', 'PAID', 'SETTLED'].includes(st) && payout.status === 'PROCESSING') {
+        payout.status = 'SETTLED';
+        payout.utr = body.utr || payout.utr || '';
+        user.held = Number(Math.max(0, user.held - amt).toFixed(2));
+      } else if (['FAILED', 'REVERSED', 'REJECTED'].includes(st) && payout.status === 'PROCESSING') {
+        payout.status = st;
+        user.held = Number(Math.max(0, user.held - amt).toFixed(2));
+        user.balance = Number((user.balance + amt).toFixed(2));
+      }
+    }
+    return res.status(200).json({ ok: true, source: sourceName });
+  }
+
+  // Pay-in callback
+  const orderId = String(body.merchant_order_id || body.order_id || '').trim();
+  if (!orderId) {
+    return res.status(400).json({ ok: false, error: 'Missing order_id' });
+  }
+
+  const statusUpper = String(body.status || '').toUpperCase();
+  const eventKey = `${sourceName}:order:${orderId}:${statusUpper}`;
+  if (db.processedEvents.has(eventKey)) {
+    return res.status(200).json({ ok: true, duplicate: true, source: sourceName });
+  }
+  db.processedEvents.add(eventKey);
+
+  const existingOrder = db.orders.get(orderId);
+  if (!existingOrder) {
+    db.orders.set(orderId, {
+      userId: 'player_001',
+      amount: Number(body.amount || 0),
+      status: statusUpper || 'PENDING',
+      provider: sourceName,
+    });
+  }
+
+  if (statusUpper === 'PAID' || statusUpper === 'SUCCESS') {
+    const result = creditOrderOnce(orderId, Number(body.amount || existingOrder?.amount || 0), body.utr || '');
+    return res.status(200).json({
+      ok: true,
+      source: sourceName,
+      order_id: orderId,
+      credited: result.credited,
+      balance: db.users.player_001.balance,
+    });
+  }
+
+  if (['FAILED', 'EXPIRED', 'CANCELLED'].includes(statusUpper)) {
+    const order = db.orders.get(orderId);
+    if (order && order.status === 'PENDING') order.status = statusUpper;
+  }
+
+  return res.status(200).json({ ok: true, source: sourceName, order_id: orderId });
+}
+
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    sandboxMock: isSandboxMockEnabled(),
+    gatewayUrl: getGatewayUrl(),
+    webhookUrl: getWebhookUrl(),
+    hasWebhookSecret: Boolean(getWebhookSecret()),
+  });
 });
 
-app.get('/api/wallet', (req, res) => {
+app.get('/api/wallet', (_req, res) => {
   res.json(db.users.player_001);
 });
+
+// Unified callback receivers (set callback_url in Admin -> Merchants to /api/callbacks/novapay)
+app.post('/api/callbacks/novapay', (req, res) => handleCallbackPayload('novapay-callback', req, res));
+app.post('/webhooks/novapay', (req, res) => handleCallbackPayload('novapay', req, res));
+app.post('/webhooks/novapay-gateway', (req, res) => handleCallbackPayload('novapay-gateway', req, res));
+app.post('/webhooks/novapya', (req, res) => handleCallbackPayload('novapya', req, res));
 
 app.post('/api/game/settle', (req, res) => {
   const userId = 'player_001';
@@ -146,13 +229,7 @@ app.post('/api/game/settle', (req, res) => {
     ];
     const hit = segments[Math.floor(Math.random() * segments.length)];
     user.balance = Number((user.balance - bet + bet * hit.mult).toFixed(2));
-    return res.json({
-      game,
-      label: hit.label,
-      mult: hit.mult,
-      balance: user.balance,
-      held: user.held,
-    });
+    return res.json({ game, label: hit.label, mult: hit.mult, balance: user.balance, held: user.held });
   }
 
   return res.status(400).json({ error: 'Unsupported game' });
@@ -166,51 +243,40 @@ app.post('/api/payin/create', async (req, res) => {
     return res.status(400).json({ error: 'Invalid amount' });
   }
 
-  const orderId = `ORD_${crypto.randomUUID()}`;
-  db.orders.set(orderId, { userId, amount, status: 'PENDING' });
+  const merchantOrderId = `GAME_${userId}_${Date.now()}`;
+  db.orders.set(merchantOrderId, {
+    userId,
+    amount,
+    status: 'PENDING',
+    provider: 'novapay-gateway',
+  });
 
   if (isSandboxMockEnabled()) {
-    const order = db.orders.get(orderId);
-    order.status = 'SUCCESS';
-    db.users[userId].balance = Number((db.users[userId].balance + amount).toFixed(2));
+    const credited = creditOrderOnce(merchantOrderId, amount, 'MOCK_UTR');
     return res.status(201).json({
-      order_id: orderId,
+      order_id: merchantOrderId,
       status: 'SUCCESS',
       mock: true,
-      balance: db.users[userId].balance,
+      balance: credited.balance ?? db.users[userId].balance,
       held: db.users[userId].held,
       checkout_url: null,
     });
   }
 
-  const baseUrl = getNovaPayBaseUrl();
-  if (!baseUrl) {
-    db.orders.get(orderId).status = 'FAILED';
-    return res.status(502).json({
-      error: 'Gateway order creation failed',
-      upstreamStatus: null,
-      upstreamUrl: null,
-      details: { message: 'NOVAPAY_BASE_URL is not configured' },
-    });
-  }
-
-  const upstreamUrl = `${baseUrl}/api/v1/orders`;
+  const upstreamUrl = `${getGatewayUrl()}/api/h2h/create-order`;
 
   try {
     const upstream = await fetch(upstreamUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY || ''}`,
-        ...(process.env.NOVAPAY_MERCHANT_ID
-          ? { 'X-Merchant-Id': process.env.NOVAPAY_MERCHANT_ID }
-          : {}),
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        order_id: orderId,
-        amount,
-        currency: 'INR',
-        customer_id: userId,
+        amount: amount.toFixed(2),
+        merchant_id: process.env.MERCHANT_ID || 'MERCH_DEFAULT',
+        merchant_order_id: merchantOrderId,
+        notify_url: getWebhookUrl(),
+        name: req.body?.name || 'Player',
+        mobile: req.body?.mobile || '9999999999',
+        email: req.body?.email || 'player@novopay.local',
       }),
     });
 
@@ -222,8 +288,9 @@ app.post('/api/payin/create', async (req, res) => {
       gatewayData = { raw: rawText };
     }
 
-    if (!upstream.ok) {
-      db.orders.get(orderId).status = 'FAILED';
+    const gwOrder = gatewayData?.data || {};
+    if (!upstream.ok || (gatewayData?.code !== undefined && Number(gatewayData.code) !== 200)) {
+      db.orders.get(merchantOrderId).status = 'FAILED';
       return res.status(502).json({
         error: 'Gateway order creation failed',
         upstreamStatus: upstream.status,
@@ -232,13 +299,26 @@ app.post('/api/payin/create', async (req, res) => {
       });
     }
 
-    return res.status(201).json({
-      order_id: orderId,
+    const gatewayOrderId = String(gwOrder.order_id || merchantOrderId);
+    const orderRecord = {
+      userId,
+      amount,
       status: 'PENDING',
-      checkout_url: gatewayData.payment_url || gatewayData.checkout_url || null,
+      provider: 'novapay-gateway',
+      merchant_order_id: merchantOrderId,
+      gateway_order_id: gatewayOrderId,
+    };
+    db.orders.set(merchantOrderId, orderRecord);
+    db.orders.set(gatewayOrderId, orderRecord);
+
+    return res.status(201).json({
+      order_id: gatewayOrderId,
+      merchant_order_id: merchantOrderId,
+      status: 'PENDING',
+      checkout_url: gwOrder.checkout_url || gwOrder.external_payment_url || null,
     });
   } catch (err) {
-    db.orders.get(orderId).status = 'FAILED';
+    db.orders.get(merchantOrderId).status = 'FAILED';
     return res.status(502).json({
       error: 'Gateway order creation failed',
       upstreamStatus: null,
@@ -248,31 +328,87 @@ app.post('/api/payin/create', async (req, res) => {
   }
 });
 
-app.post('/api/payout/create', async (req, res) => {
-  const userId = 'player_001';
-  const amount = Number(req.body?.amount);
-  const destination = req.body?.destination;
-
-  if (!Number.isFinite(amount) || amount <= 0 || !destination) {
-    return res.status(400).json({ error: 'Invalid payout amount or destination' });
-  }
-
-  const user = db.users[userId];
-  if (user.balance < amount) {
-    return res.status(400).json({ error: 'Insufficient balance' });
-  }
-
-  const payoutId = `PAY_${crypto.randomUUID()}`;
-  user.balance = Number((user.balance - amount).toFixed(2));
-  user.held = Number((user.held + amount).toFixed(2));
-  db.payouts.set(payoutId, { userId, amount, destination, status: 'PROCESSING' });
+app.get('/api/payin/status/:orderId', async (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const localOrder = db.orders.get(orderId);
 
   if (isSandboxMockEnabled()) {
-    const payout = db.payouts.get(payoutId);
-    payout.status = 'SETTLED';
+    return res.json({
+      order_id: orderId,
+      status: localOrder?.status || 'SUCCESS',
+      balance: db.users.player_001.balance,
+      held: db.users.player_001.held,
+    });
+  }
+
+  try {
+    const resp = await fetch(`${getGatewayUrl()}/api/h2h/order/${encodeURIComponent(orderId)}`, {
+      cache: 'no-store',
+    });
+    const json = await resp.json().catch(() => ({}));
+    const gwOrder = json?.data;
+
+    if (resp.ok && gwOrder) {
+      const st = String(gwOrder.status || 'PENDING').toUpperCase();
+      if (st === 'PAID' || st === 'SUCCESS') {
+        const amt = Number(gwOrder.amount || localOrder?.amount || 0);
+        creditOrderOnce(orderId, amt, gwOrder.utr || '');
+        if (localOrder?.merchant_order_id) {
+          creditOrderOnce(localOrder.merchant_order_id, amt, gwOrder.utr || '');
+        }
+      }
+      return res.json({
+        order_id: orderId,
+        status: st,
+        utr: gwOrder.utr || '',
+        balance: db.users.player_001.balance,
+        held: db.users.player_001.held,
+      });
+    }
+  } catch (_) {}
+
+  return res.json({
+    order_id: orderId,
+    status: localOrder?.status || 'PENDING',
+    balance: db.users.player_001.balance,
+    held: db.users.player_001.held,
+  });
+});
+
+app.post('/api/payout/create', async (req, res) => {
+  const userId = 'player_001';
+  const user = db.users[userId];
+  const amount = Number(req.body?.amount);
+  const accountNumber = String(req.body?.account_number || '').replace(/\s+/g, '').trim();
+  const accountCode = String(req.body?.account_code || req.body?.ifsc || '').replace(/\s+/g, '').toUpperCase().trim();
+  const beneficiaryName = String(req.body?.name || 'Player').trim();
+
+  if (!Number.isFinite(amount) || amount <= 0 || amount > user.balance) {
+    return res.status(400).json({ error: 'Invalid or insufficient balance' });
+  }
+  if (!/^\d{9,18}$/.test(accountNumber) || !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(accountCode)) {
+    return res.status(400).json({ error: 'Valid account_number and IFSC account_code are required' });
+  }
+
+  const merchantOrderNo = `PO_${userId}_${Date.now()}`;
+  user.balance = Number((user.balance - amount).toFixed(2));
+  user.held = Number((user.held + amount).toFixed(2));
+
+  const payoutRecord = {
+    userId,
+    amount,
+    account_number: accountNumber,
+    account_code: accountCode,
+    merchant_order_no: merchantOrderNo,
+    status: 'PROCESSING',
+  };
+  db.payouts.set(merchantOrderNo, payoutRecord);
+
+  if (isSandboxMockEnabled()) {
+    payoutRecord.status = 'SETTLED';
     user.held = Number(Math.max(0, user.held - amount).toFixed(2));
     return res.status(201).json({
-      payout_id: payoutId,
+      payout_id: merchantOrderNo,
       status: 'SETTLED',
       mock: true,
       balance: user.balance,
@@ -280,73 +416,58 @@ app.post('/api/payout/create', async (req, res) => {
     });
   }
 
-  const baseUrl = getNovaPayBaseUrl();
-  if (!baseUrl) {
-    const payout = db.payouts.get(payoutId);
-    payout.status = 'FAILED';
-    user.held = Number(Math.max(0, user.held - amount).toFixed(2));
-    user.balance = Number((user.balance + amount).toFixed(2));
-    return res.status(502).json({
-      error: 'Gateway payout rejected',
-      upstreamStatus: null,
-      upstreamUrl: null,
-      details: { message: 'NOVAPAY_BASE_URL is not configured' },
-    });
-  }
-
-  const upstreamUrl = `${baseUrl}/api/v1/payouts`;
+  const upstreamUrl = `${getGatewayUrl()}/api/payout/create`;
 
   try {
     const upstream = await fetch(upstreamUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY || ''}`,
-        ...(process.env.NOVAPAY_MERCHANT_ID
-          ? { 'X-Merchant-Id': process.env.NOVAPAY_MERCHANT_ID }
-          : {}),
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        payout_id: payoutId,
-        amount,
-        currency: 'INR',
-        destination,
+        account_number: accountNumber,
+        account_code: accountCode,
+        amount: amount.toFixed(2),
+        name: beneficiaryName,
+        mobile: String(req.body?.mobile || '9999999999').trim(),
+        email: String(req.body?.email || 'payout@novopay.local').trim(),
+        merchant_order_no: merchantOrderNo,
+        notify_url: getWebhookUrl(),
       }),
     });
 
     const rawText = await upstream.text();
-    let gatewayData;
+    let json;
     try {
-      gatewayData = rawText ? JSON.parse(rawText) : {};
+      json = rawText ? JSON.parse(rawText) : {};
     } catch {
-      gatewayData = { raw: rawText };
+      json = { raw: rawText };
     }
 
-    if (!upstream.ok) {
-      const payout = db.payouts.get(payoutId);
-      payout.status = 'FAILED';
+    if (!upstream.ok || (json?.code !== undefined && Number(json.code) !== 200)) {
+      payoutRecord.status = 'FAILED';
       user.held = Number(Math.max(0, user.held - amount).toFixed(2));
       user.balance = Number((user.balance + amount).toFixed(2));
       return res.status(502).json({
         error: 'Gateway payout rejected',
         upstreamStatus: upstream.status,
         upstreamUrl,
-        details: gatewayData,
+        details: json,
       });
     }
 
+    const gwPayout = json?.data || {};
+    if (gwPayout.payout_id) db.payouts.set(gwPayout.payout_id, payoutRecord);
+
     return res.status(201).json({
-      payout_id: payoutId,
-      status: 'PROCESSING',
+      payout_id: gwPayout.payout_id || merchantOrderNo,
+      status: gwPayout.status || 'PROCESSING',
       balance: user.balance,
       held: user.held,
     });
   } catch (err) {
-    const payout = db.payouts.get(payoutId);
-    payout.status = 'FAILED';
+    payoutRecord.status = 'FAILED';
     user.held = Number(Math.max(0, user.held - amount).toFixed(2));
     user.balance = Number((user.balance + amount).toFixed(2));
-    return res.status(500).json({
+    return res.status(502).json({
       error: 'Upstream payout error',
       upstreamUrl,
       details: { message: err.message },
@@ -354,29 +475,7 @@ app.post('/api/payout/create', async (req, res) => {
   }
 });
 
-function verifySignature(rawBody, timestamp, signature) {
-  const secret = process.env.NOVAPAY_WEBHOOK_SECRET || '';
-  if (!secret || !signature) return false;
-
-  if (timestamp) {
-    const tsMs = Number(timestamp) * (String(timestamp).length <= 10 ? 1000 : 1);
-    if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 5 * 60 * 1000) {
-      return false;
-    }
-  }
-
-  const signedPayload = timestamp ? `${timestamp}.${rawBody.toString('utf8')}` : rawBody;
-  const expectedHex = crypto.createHmac('sha256', secret).update(signedPayload).digest('hex');
-
-  const normalizedSig = signature.replace(/^sha256=/i, '');
-  const expectedBuf = Buffer.from(expectedHex, 'utf8');
-  const actualBuf = Buffer.from(normalizedSig, 'utf8');
-
-  if (expectedBuf.length !== actualBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, actualBuf);
-}
-
 const port = Number(process.env.PORT || 4000);
 app.listen(port, () => {
-  console.log(`NovaPay backend listening on port ${port}`);
+  console.log(`Game backend listening on port ${port}`);
 });
