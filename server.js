@@ -33,6 +33,14 @@ const db = {
   events: new Set(),
 };
 
+function isSandboxMockEnabled() {
+  return String(process.env.SANDBOX_MOCK || '').toLowerCase() === 'true';
+}
+
+function getNovaPayBaseUrl() {
+  return String(process.env.NOVAPAY_BASE_URL || '').replace(/\/+$/, '');
+}
+
 // --- 1. Webhook route MUST come BEFORE express.json() ---
 app.post(
   '/webhooks/novapay',
@@ -102,7 +110,7 @@ app.post(
 app.use(express.json());
 
 app.get('/health', (req, res) => {
-  res.status(200).json({ ok: true });
+  res.status(200).json({ ok: true, sandboxMock: isSandboxMockEnabled() });
 });
 
 app.get('/api/wallet', (req, res) => {
@@ -161,12 +169,39 @@ app.post('/api/payin/create', async (req, res) => {
   const orderId = `ORD_${crypto.randomUUID()}`;
   db.orders.set(orderId, { userId, amount, status: 'PENDING' });
 
+  if (isSandboxMockEnabled()) {
+    const order = db.orders.get(orderId);
+    order.status = 'SUCCESS';
+    db.users[userId].balance = Number((db.users[userId].balance + amount).toFixed(2));
+    return res.status(201).json({
+      order_id: orderId,
+      status: 'SUCCESS',
+      mock: true,
+      balance: db.users[userId].balance,
+      held: db.users[userId].held,
+      checkout_url: null,
+    });
+  }
+
+  const baseUrl = getNovaPayBaseUrl();
+  if (!baseUrl) {
+    db.orders.get(orderId).status = 'FAILED';
+    return res.status(502).json({
+      error: 'Gateway order creation failed',
+      upstreamStatus: null,
+      upstreamUrl: null,
+      details: { message: 'NOVAPAY_BASE_URL is not configured' },
+    });
+  }
+
+  const upstreamUrl = `${baseUrl}/api/v1/orders`;
+
   try {
-    const upstream = await fetch(`${process.env.NOVAPAY_BASE_URL}/api/v1/orders`, {
+    const upstream = await fetch(upstreamUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY}`,
+        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY || ''}`,
         ...(process.env.NOVAPAY_MERCHANT_ID
           ? { 'X-Merchant-Id': process.env.NOVAPAY_MERCHANT_ID }
           : {}),
@@ -179,10 +214,22 @@ app.post('/api/payin/create', async (req, res) => {
       }),
     });
 
-    const gatewayData = await upstream.json().catch(() => ({}));
+    const rawText = await upstream.text();
+    let gatewayData;
+    try {
+      gatewayData = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      gatewayData = { raw: rawText };
+    }
+
     if (!upstream.ok) {
       db.orders.get(orderId).status = 'FAILED';
-      return res.status(502).json({ error: 'Gateway order creation failed', details: gatewayData });
+      return res.status(502).json({
+        error: 'Gateway order creation failed',
+        upstreamStatus: upstream.status,
+        upstreamUrl,
+        details: gatewayData,
+      });
     }
 
     return res.status(201).json({
@@ -191,7 +238,13 @@ app.post('/api/payin/create', async (req, res) => {
       checkout_url: gatewayData.payment_url || gatewayData.checkout_url || null,
     });
   } catch (err) {
-    return res.status(500).json({ error: 'Upstream request error', message: err.message });
+    db.orders.get(orderId).status = 'FAILED';
+    return res.status(502).json({
+      error: 'Gateway order creation failed',
+      upstreamStatus: null,
+      upstreamUrl,
+      details: { message: err.message },
+    });
   }
 });
 
@@ -214,12 +267,41 @@ app.post('/api/payout/create', async (req, res) => {
   user.held = Number((user.held + amount).toFixed(2));
   db.payouts.set(payoutId, { userId, amount, destination, status: 'PROCESSING' });
 
+  if (isSandboxMockEnabled()) {
+    const payout = db.payouts.get(payoutId);
+    payout.status = 'SETTLED';
+    user.held = Number(Math.max(0, user.held - amount).toFixed(2));
+    return res.status(201).json({
+      payout_id: payoutId,
+      status: 'SETTLED',
+      mock: true,
+      balance: user.balance,
+      held: user.held,
+    });
+  }
+
+  const baseUrl = getNovaPayBaseUrl();
+  if (!baseUrl) {
+    const payout = db.payouts.get(payoutId);
+    payout.status = 'FAILED';
+    user.held = Number(Math.max(0, user.held - amount).toFixed(2));
+    user.balance = Number((user.balance + amount).toFixed(2));
+    return res.status(502).json({
+      error: 'Gateway payout rejected',
+      upstreamStatus: null,
+      upstreamUrl: null,
+      details: { message: 'NOVAPAY_BASE_URL is not configured' },
+    });
+  }
+
+  const upstreamUrl = `${baseUrl}/api/v1/payouts`;
+
   try {
-    const upstream = await fetch(`${process.env.NOVAPAY_BASE_URL}/api/v1/payouts`, {
+    const upstream = await fetch(upstreamUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY}`,
+        Authorization: `Bearer ${process.env.NOVAPAY_API_KEY || ''}`,
         ...(process.env.NOVAPAY_MERCHANT_ID
           ? { 'X-Merchant-Id': process.env.NOVAPAY_MERCHANT_ID }
           : {}),
@@ -232,13 +314,25 @@ app.post('/api/payout/create', async (req, res) => {
       }),
     });
 
-    const gatewayData = await upstream.json().catch(() => ({}));
+    const rawText = await upstream.text();
+    let gatewayData;
+    try {
+      gatewayData = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      gatewayData = { raw: rawText };
+    }
+
     if (!upstream.ok) {
       const payout = db.payouts.get(payoutId);
       payout.status = 'FAILED';
       user.held = Number(Math.max(0, user.held - amount).toFixed(2));
       user.balance = Number((user.balance + amount).toFixed(2));
-      return res.status(502).json({ error: 'Gateway payout rejected', details: gatewayData });
+      return res.status(502).json({
+        error: 'Gateway payout rejected',
+        upstreamStatus: upstream.status,
+        upstreamUrl,
+        details: gatewayData,
+      });
     }
 
     return res.status(201).json({
@@ -252,7 +346,11 @@ app.post('/api/payout/create', async (req, res) => {
     payout.status = 'FAILED';
     user.held = Number(Math.max(0, user.held - amount).toFixed(2));
     user.balance = Number((user.balance + amount).toFixed(2));
-    return res.status(500).json({ error: 'Upstream payout error', message: err.message });
+    return res.status(500).json({
+      error: 'Upstream payout error',
+      upstreamUrl,
+      details: { message: err.message },
+    });
   }
 });
 
