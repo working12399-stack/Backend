@@ -52,6 +52,10 @@ function getWebhookUrl() {
   ).trim();
 }
 
+function getMerchantId() {
+  return String(process.env.MERCHANT_ID || 'MERCH_MXRXPM2W').trim();
+}
+
 function getWebhookSecret() {
   return String(process.env.WEBHOOK_SECRET || '').trim();
 }
@@ -79,18 +83,25 @@ function verifySortedHmac(payload, secret) {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
+function getCanonicalOrderKey(orderId) {
+  const rec = db.orders.get(orderId);
+  if (!rec) return orderId;
+  return rec.merchant_order_id || rec.gateway_order_id || orderId;
+}
+
 function creditOrderOnce(orderId, amount, utr = '') {
   const order = db.orders.get(orderId);
   if (!order) return { credited: false, reason: 'order_not_found' };
 
+  const canonicalKey = order.merchant_order_id || order.gateway_order_id || orderId;
   order.status = 'PAID';
   if (utr) order.utr = utr;
 
-  if (db.creditedOrders.has(orderId)) {
-    return { credited: false, duplicate: true, order };
+  if (db.creditedOrders.has(canonicalKey)) {
+    return { credited: false, duplicate: true, order, balance: db.users[order.userId || 'player_001']?.balance };
   }
 
-  db.creditedOrders.add(orderId);
+  db.creditedOrders.add(canonicalKey);
   const userId = order.userId || 'player_001';
   const user = db.users[userId] || (db.users[userId] = { balance: 0, held: 0 });
   user.balance = Number((user.balance + Number(amount || order.amount || 0)).toFixed(2));
@@ -109,24 +120,31 @@ function handleCallbackPayload(sourceName, req, res) {
 
   // Payout status callback
   if (body.event === 'payout.status') {
-    const payoutRef = String(body.merchant_order_id || body.merchant_order_no || body.payout_id || '').trim();
-    const eventKey = `${sourceName}:payout:${payoutRef}:${String(body.status || '').toUpperCase()}`;
+    const payoutRef = String(
+      body.merchant_order_id || body.merchant_order_no || body.payout_id || ''
+    ).trim();
+    const st = String(body.status || '').toUpperCase();
+    const eventKey = `${sourceName}:payout:${payoutRef}:${st}`;
     if (db.processedEvents.has(eventKey)) {
       return res.status(200).json({ ok: true, duplicate: true, source: sourceName });
     }
     db.processedEvents.add(eventKey);
 
-    const payout = db.payouts.get(payoutRef);
+    const payout =
+      db.payouts.get(payoutRef) ||
+      (body.payout_id ? db.payouts.get(String(body.payout_id).trim()) : null) ||
+      (body.merchant_order_no ? db.payouts.get(String(body.merchant_order_no).trim()) : null);
+
     if (payout) {
-      const st = String(body.status || '').toUpperCase();
       const user = db.users[payout.userId] || (db.users[payout.userId] = { balance: 0, held: 0 });
       const amt = Number(payout.amount || 0);
+      const isOpen = ['PROCESSING', 'PENDING'].includes(String(payout.status || '').toUpperCase());
 
-      if (['SUCCESS', 'PAID', 'SETTLED'].includes(st) && payout.status === 'PROCESSING') {
+      if (['SUCCESS', 'PAID', 'SETTLED'].includes(st) && isOpen) {
         payout.status = 'SETTLED';
         payout.utr = body.utr || payout.utr || '';
         user.held = Number(Math.max(0, user.held - amt).toFixed(2));
-      } else if (['FAILED', 'REVERSED', 'REJECTED'].includes(st) && payout.status === 'PROCESSING') {
+      } else if (['FAILED', 'REVERSED', 'REJECTED'].includes(st) && isOpen) {
         payout.status = st;
         user.held = Number(Math.max(0, user.held - amt).toFixed(2));
         user.balance = Number((user.balance + amt).toFixed(2));
@@ -142,7 +160,8 @@ function handleCallbackPayload(sourceName, req, res) {
   }
 
   const statusUpper = String(body.status || '').toUpperCase();
-  const eventKey = `${sourceName}:order:${orderId}:${statusUpper}`;
+  const canonicalKey = getCanonicalOrderKey(orderId);
+  const eventKey = `${sourceName}:order:${canonicalKey}:${statusUpper}`;
   if (db.processedEvents.has(eventKey)) {
     return res.status(200).json({ ok: true, duplicate: true, source: sourceName });
   }
@@ -155,11 +174,16 @@ function handleCallbackPayload(sourceName, req, res) {
       amount: Number(body.amount || 0),
       status: statusUpper || 'PENDING',
       provider: sourceName,
+      merchant_order_id: orderId,
     });
   }
 
   if (statusUpper === 'PAID' || statusUpper === 'SUCCESS') {
-    const result = creditOrderOnce(orderId, Number(body.amount || existingOrder?.amount || 0), body.utr || '');
+    const result = creditOrderOnce(
+      orderId,
+      Number(body.amount || existingOrder?.amount || 0),
+      body.utr || ''
+    );
     return res.status(200).json({
       ok: true,
       source: sourceName,
@@ -186,6 +210,7 @@ app.get('/health', (_req, res) => {
     sandboxMock: isSandboxMockEnabled(),
     gatewayUrl: getGatewayUrl(),
     webhookUrl: getWebhookUrl(),
+    merchantId: getMerchantId(),
     hasWebhookSecret: Boolean(getWebhookSecret()),
   });
 });
@@ -244,11 +269,14 @@ app.post('/api/payin/create', async (req, res) => {
   }
 
   const merchantOrderId = `GAME_${userId}_${Date.now()}`;
+  const merchantId = String(req.body?.merchant_id || getMerchantId()).trim();
   db.orders.set(merchantOrderId, {
     userId,
     amount,
     status: 'PENDING',
     provider: 'novapay-gateway',
+    merchant_id: merchantId,
+    merchant_order_id: merchantOrderId,
   });
 
   if (isSandboxMockEnabled()) {
@@ -271,7 +299,7 @@ app.post('/api/payin/create', async (req, res) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         amount: amount.toFixed(2),
-        merchant_id: process.env.MERCHANT_ID || 'MERCH_DEFAULT',
+        merchant_id: merchantId,
         merchant_order_id: merchantOrderId,
         notify_url: getWebhookUrl(),
         name: req.body?.name || 'Player',
@@ -305,6 +333,7 @@ app.post('/api/payin/create', async (req, res) => {
       amount,
       status: 'PENDING',
       provider: 'novapay-gateway',
+      merchant_id: merchantId,
       merchant_order_id: merchantOrderId,
       gateway_order_id: gatewayOrderId,
     };
@@ -353,9 +382,6 @@ app.get('/api/payin/status/:orderId', async (req, res) => {
       if (st === 'PAID' || st === 'SUCCESS') {
         const amt = Number(gwOrder.amount || localOrder?.amount || 0);
         creditOrderOnce(orderId, amt, gwOrder.utr || '');
-        if (localOrder?.merchant_order_id) {
-          creditOrderOnce(localOrder.merchant_order_id, amt, gwOrder.utr || '');
-        }
       }
       return res.json({
         order_id: orderId,
@@ -380,8 +406,12 @@ app.post('/api/payout/create', async (req, res) => {
   const user = db.users[userId];
   const amount = Number(req.body?.amount);
   const accountNumber = String(req.body?.account_number || '').replace(/\s+/g, '').trim();
-  const accountCode = String(req.body?.account_code || req.body?.ifsc || '').replace(/\s+/g, '').toUpperCase().trim();
+  const accountCode = String(req.body?.account_code || req.body?.ifsc || '')
+    .replace(/\s+/g, '')
+    .toUpperCase()
+    .trim();
   const beneficiaryName = String(req.body?.name || 'Player').trim();
+  const merchantId = String(req.body?.merchant_id || getMerchantId()).trim();
 
   if (!Number.isFinite(amount) || amount <= 0 || amount > user.balance) {
     return res.status(400).json({ error: 'Invalid or insufficient balance' });
@@ -396,6 +426,7 @@ app.post('/api/payout/create', async (req, res) => {
 
   const payoutRecord = {
     userId,
+    merchant_id: merchantId,
     amount,
     account_number: accountNumber,
     account_code: accountCode,
@@ -423,6 +454,7 @@ app.post('/api/payout/create', async (req, res) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        merchant_id: merchantId,
         account_number: accountNumber,
         account_code: accountCode,
         amount: amount.toFixed(2),
@@ -455,7 +487,10 @@ app.post('/api/payout/create', async (req, res) => {
     }
 
     const gwPayout = json?.data || {};
-    if (gwPayout.payout_id) db.payouts.set(gwPayout.payout_id, payoutRecord);
+    if (gwPayout.payout_id) {
+      payoutRecord.payout_id = String(gwPayout.payout_id);
+      db.payouts.set(payoutRecord.payout_id, payoutRecord);
+    }
 
     return res.status(201).json({
       payout_id: gwPayout.payout_id || merchantOrderNo,
